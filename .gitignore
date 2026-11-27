@@ -1,0 +1,21 @@
+# Dependencies & build outputs
+node_modules/
+frontend/node_modules/
+frontend/dist/
+dist/
+build/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+*.zip
+
+# Environment & OS files
+.env
+.env.*
+!.env.example
+.DS_Store
+*.pkg
