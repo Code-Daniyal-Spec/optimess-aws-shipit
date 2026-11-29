@@ -182,9 +182,6 @@ def ensure_database_seeded(force=False):
     today_str = now_ist.strftime("%Y-%m-%d")
     tomorrow_str = (now_ist + timedelta(days=1)).strftime("%Y-%m-%d")
 
-    # Seed users
-    # 23ME10045: 20 historical meals avg Rs50 = Rs1000 + seeded REDEEMED Lunch Rs50 = Rs1050
-    # 23CS10012: 24 historical meals avg Rs50 = Rs1200 + seeded OPTED_IN Dinner Rs50 = Rs1250
     users = [
         {
             "PK": "USER#23ME10045", "SK": "PROFILE",
@@ -220,21 +217,20 @@ def ensure_database_seeded(force=False):
 
     # Clean ALL bookings and reviews for today + tomorrow
     slots = ["BREAKFAST", "LUNCH", "SNACKS", "DINNER"]
-    rolls = ["23ME10045", "23CS10012"]
     for dt in [today_str, tomorrow_str]:
         for s in slots:
             mid = f"MEAL#{dt}#{s}"
-            for r in rolls:
-                try:
-                    table.delete_item(Key={"PK": mid, "SK": f"USER#{r}"})
-                except Exception:
-                    pass
-                try:
-                    table.delete_item(Key={"PK": mid, "SK": f"REVIEW#{r}"})
-                except Exception:
-                    pass
+            existing_rows = table.query(
+                KeyConditionExpression="PK = :pk",
+                ExpressionAttributeValues={":pk": mid}
+            ).get("Items", [])
+            for row in existing_rows:
+                if row.get("SK") != "META":
+                    try:
+                        table.delete_item(Key={"PK": row["PK"], "SK": row["SK"]})
+                    except Exception:
+                        pass
 
-    # Seed meals with correct DOW menus
     for dt in [today_str, tomorrow_str]:
         meal_configs = get_menu_for_date(dt)
         for m in meal_configs:
@@ -250,7 +246,6 @@ def ensure_database_seeded(force=False):
                 "opted_in_count": opted_count, "redeemed_count": redeemed_count
             })
 
-    # Seed 2 OPTED_IN bookings for Today's Dinner (Rs50 each)
     today_dinner_id = f"MEAL#{today_str}#DINNER"
     bk1_id = f"BK-{uuid.uuid4().hex[:8].upper()}"
     table.put_item(Item={
@@ -269,7 +264,6 @@ def ensure_database_seeded(force=False):
         "opted_at": now_ist.isoformat()
     })
 
-    # Seed a REDEEMED Lunch booking + anonymous review
     today_lunch_id = f"MEAL#{today_str}#LUNCH"
     bklunch_id = f"BK-{uuid.uuid4().hex[:8].upper()}"
     table.put_item(Item={
@@ -280,7 +274,6 @@ def ensure_database_seeded(force=False):
         "opted_at": (now_ist - timedelta(hours=3)).isoformat(),
         "redeemed_at": (now_ist - timedelta(hours=1)).isoformat()
     })
-    # Anonymous review — no roll_no or student_name stored
     table.put_item(Item={
         "PK": today_lunch_id, "SK": "REVIEW#23ME10045",
         "meal_id": today_lunch_id,
@@ -338,15 +331,19 @@ def handle_get_meals(query_params, auth_user):
             cutoff_hour = int(meal_item.get("cutoff_hour", 6))
             is_past_cutoff = (dt == today_str) and (current_hour >= cutoff_hour)
             booking_info = table.get_item(Key={"PK": meal_id, "SK": f"USER#{target_roll}"}).get("Item") if target_roll else None
-            # Anonymized reviews
             raw_reviews = table.query(
                 KeyConditionExpression="PK = :pk AND begins_with(SK, :sk_prefix)",
                 ExpressionAttributeValues={":pk": meal_id, ":sk_prefix": "REVIEW#"}
             ).get("Items", [])
-            reviews = [{"rating": r.get("rating"), "comment": r.get("comment"), "sentiment": r.get("sentiment"),
-                        "sentiment_scores": r.get("sentiment_scores"), "key_phrases": r.get("key_phrases"),
-                        "created_at": r.get("created_at"), "reviewer": "Anonymous Boarder \u2022 Verified Diner"} for r in raw_reviews]
-            # Active bookings for staff
+            reviews = [{
+                "rating": r.get("rating"),
+                "comment": r.get("comment"),
+                "sentiment": r.get("sentiment"),
+                "sentiment_scores": r.get("sentiment_scores"),
+                "key_phrases": r.get("key_phrases"),
+                "created_at": r.get("created_at"),
+                "reviewer": "Anonymous Boarder \u2022 Verified Diner"
+            } for r in raw_reviews]
             active_bookings = []
             if auth_user and auth_user.get("role") in ["STAFF", "ADMIN"]:
                 bks = table.query(
@@ -354,18 +351,27 @@ def handle_get_meals(query_params, auth_user):
                     ExpressionAttributeValues={":pk": meal_id, ":user_prefix": "USER#"}
                 ).get("Items", [])
                 active_bookings = [b for b in bks if b.get("status") == "OPTED_IN"]
-            result_meals.append({**meal_item, "is_locked": is_past_cutoff or dt < today_str,
-                                 "booking": booking_info, "active_bookings": active_bookings, "reviews": reviews})
+            result_meals.append({
+                **meal_item,
+                "is_locked": is_past_cutoff or dt < today_str,
+                "booking": booking_info,
+                "active_bookings": active_bookings,
+                "reviews": reviews
+            })
 
-    return json_response(200, {"today": today_str, "tomorrow": tomorrow_str,
-                                "current_hour_ist": current_hour, "meals": result_meals})
+    return json_response(200, {
+        "today": today_str,
+        "tomorrow": tomorrow_str,
+        "current_hour_ist": current_hour,
+        "meals": result_meals
+    })
 
 def handle_opt_in(body, auth_user):
     if not auth_user or auth_user.get("role") != "BOARDER":
         return json_response(403, {"error": "Only registered boarders can opt into meals"})
     roll_no = auth_user["roll_no"]
     meal_id = body.get("meal_id")
-    demo_override = body.get("demo_override", False)
+    demo_override = bool(body.get("demo_override", False))
     if not meal_id:
         return json_response(400, {"error": "meal_id is required"})
 
@@ -400,19 +406,25 @@ def handle_opt_in(body, auth_user):
         "qr_token": qr_token, "opted_at": now_ist.isoformat()
     }
     table.put_item(Item=new_booking)
-    table.update_item(Key={"PK": meal_id, "SK": "META"},
-                      UpdateExpression="ADD opted_in_count :inc",
-                      ExpressionAttributeValues={":inc": Decimal("1")})
-    user_resp = table.update_item(Key={"PK": f"USER#{roll_no}", "SK": "PROFILE"},
-                                   UpdateExpression="ADD total_billed :price",
-                                   ExpressionAttributeValues={":price": authoritative_price},
-                                   ReturnValues="ALL_NEW")
+    table.update_item(
+        Key={"PK": meal_id, "SK": "META"},
+        UpdateExpression="ADD opted_in_count :inc",
+        ExpressionAttributeValues={":inc": Decimal("1")}
+    )
+    user_resp = table.update_item(
+        Key={"PK": f"USER#{roll_no}", "SK": "PROFILE"},
+        UpdateExpression="ADD total_billed :price",
+        ExpressionAttributeValues={":price": authoritative_price},
+        ReturnValues="ALL_NEW"
+    )
     updated_user = user_resp.get("Attributes", {})
     total_billed = updated_user.get("total_billed", Decimal("0"))
     remaining = updated_user.get("semester_deposit", Decimal("18000")) - total_billed
     return json_response(200, {
         "message": f"Successfully opted in for {meal_meta['name']} on {meal_date}. \u20b9{authoritative_price} billed (refundable before cutoff).",
-        "booking": new_booking, "total_billed": total_billed, "remaining_deposit": remaining,
+        "booking": new_booking,
+        "total_billed": total_billed,
+        "remaining_deposit": remaining,
         "billing_note": f"\u20b9{authoritative_price} pre-billed. 100% refundable before the 1-hour mess cutoff."
     })
 
@@ -421,7 +433,7 @@ def handle_opt_out(body, auth_user):
         return json_response(403, {"error": "Only registered boarders can opt out of meals"})
     roll_no = auth_user["roll_no"]
     meal_id = body.get("meal_id")
-    demo_override = body.get("demo_override", False)
+    demo_override = bool(body.get("demo_override", False))
     if not meal_id:
         return json_response(400, {"error": "meal_id is required"})
 
@@ -439,13 +451,15 @@ def handle_opt_out(body, auth_user):
         if meal_date == today_str and now_ist.hour >= cutoff_hour:
             return json_response(400, {"error": f"Cutoff time passed ({cutoff_hour}:00 IST). Cancellations locked to avoid food wastage."})
 
+    cancelled_at_str = now_ist.isoformat()
     try:
-        table.update_item(
+        updated_bk_resp = table.update_item(
             Key={"PK": meal_id, "SK": f"USER#{roll_no}"},
             UpdateExpression="SET #st = :c, cancelled_at = :now",
             ConditionExpression="attribute_exists(PK) AND #st = :booked",
             ExpressionAttributeNames={"#st": "status"},
-            ExpressionAttributeValues={":c": "CANCELLED", ":booked": "OPTED_IN", ":now": now_ist.isoformat()}
+            ExpressionAttributeValues={":c": "CANCELLED", ":booked": "OPTED_IN", ":now": cancelled_at_str},
+            ReturnValues="ALL_NEW"
         )
     except ClientError as e:
         if e.response["Error"]["Code"] == "ConditionalCheckFailedException":
@@ -462,22 +476,29 @@ def handle_opt_out(body, auth_user):
 
     current_count = int(meal_meta.get("opted_in_count", 0))
     if current_count > 0:
-        table.update_item(Key={"PK": meal_id, "SK": "META"},
-                          UpdateExpression="ADD opted_in_count :dec",
-                          ExpressionAttributeValues={":dec": Decimal("-1")})
+        table.update_item(
+            Key={"PK": meal_id, "SK": "META"},
+            UpdateExpression="ADD opted_in_count :dec",
+            ExpressionAttributeValues={":dec": Decimal("-1")}
+        )
 
     authoritative_price = meal_meta.get("price", Decimal("0"))
     neg_price = -Decimal(str(authoritative_price))
-    user_resp = table.update_item(Key={"PK": f"USER#{roll_no}", "SK": "PROFILE"},
-                                   UpdateExpression="ADD total_billed :refund",
-                                   ExpressionAttributeValues={":refund": neg_price},
-                                   ReturnValues="ALL_NEW")
+    user_resp = table.update_item(
+        Key={"PK": f"USER#{roll_no}", "SK": "PROFILE"},
+        UpdateExpression="ADD total_billed :refund",
+        ExpressionAttributeValues={":refund": neg_price},
+        ReturnValues="ALL_NEW"
+    )
     updated_user = user_resp.get("Attributes", {})
     total_billed = updated_user.get("total_billed", Decimal("0"))
     remaining = updated_user.get("semester_deposit", Decimal("18000")) - total_billed
     return json_response(200, {
         "message": f"Successfully cancelled booking for {meal_meta['name']}. Full refund of \u20b9{authoritative_price} credited back to your balance.",
-        "refund_amount": authoritative_price, "total_billed": total_billed, "remaining_deposit": remaining
+        "booking": updated_bk_resp.get("Attributes"),
+        "refund_amount": authoritative_price,
+        "total_billed": total_billed,
+        "remaining_deposit": remaining
     })
 
 def handle_scan_qr(body, auth_user):
@@ -511,9 +532,11 @@ def handle_scan_qr(body, auth_user):
             if not current_bk:
                 return json_response(404, {"error": "No booking found for this student and meal slot"})
             if current_bk.get("status") == "REDEEMED":
-                return json_response(409, {"error": "DUPLICATE_SCAN_REJECTED",
-                                           "message": f"Meal pass has ALREADY been redeemed at {current_bk.get('redeemed_at')}",
-                                           "booking": current_bk})
+                return json_response(409, {
+                    "error": "DUPLICATE_SCAN_REJECTED",
+                    "message": f"Meal pass has ALREADY been redeemed at {current_bk.get('redeemed_at')}",
+                    "booking": current_bk
+                })
             elif current_bk.get("status") == "CANCELLED":
                 return json_response(400, {"error": "CANCELLED_PASS", "message": "Student previously opted out and was refunded."})
             return json_response(400, {"error": f"Pass status is {current_bk.get('status')}"})
@@ -522,14 +545,18 @@ def handle_scan_qr(body, auth_user):
     meal_meta = table.get_item(Key={"PK": meal_id, "SK": "META"}).get("Item", {})
     meal_price = meal_meta.get("price", Decimal("0"))
     meal_name = meal_meta.get("name", "Meal")
-    user_resp = table.update_item(Key={"PK": f"USER#{roll_no}", "SK": "PROFILE"},
-                                   UpdateExpression="ADD meals_redeemed :one",
-                                   ExpressionAttributeValues={":one": Decimal("1")},
-                                   ReturnValues="ALL_NEW")
+    user_resp = table.update_item(
+        Key={"PK": f"USER#{roll_no}", "SK": "PROFILE"},
+        UpdateExpression="ADD meals_redeemed :one",
+        ExpressionAttributeValues={":one": Decimal("1")},
+        ReturnValues="ALL_NEW"
+    )
     updated_user = user_resp.get("Attributes", {})
-    table.update_item(Key={"PK": meal_id, "SK": "META"},
-                      UpdateExpression="ADD redeemed_count :one",
-                      ExpressionAttributeValues={":one": Decimal("1")})
+    table.update_item(
+        Key={"PK": meal_id, "SK": "META"},
+        UpdateExpression="ADD redeemed_count :one",
+        ExpressionAttributeValues={":one": Decimal("1")}
+    )
     return json_response(200, {
         "success": True,
         "message": f"Plate Verified & Redeemed! Pre-paid at Opt-In (\u20b9{meal_price}).",
@@ -590,7 +617,6 @@ def handle_review(body, auth_user):
         key_phrases = [t for t in food_terms if t in c_lower] or ["Mess Food", "RP Hall Service"]
 
     now_ist = get_now_ist()
-    # Store without roll_no/student_name in review record
     review_item = {
         "PK": meal_id, "SK": f"REVIEW#{roll_no}", "meal_id": meal_id,
         "rating": Decimal(str(rating_int)), "comment": comment,
@@ -624,10 +650,12 @@ def handle_dashboard():
             total_billed_sum += Decimal(str(item.get("total_billed", 0)))
             total_meals_redeemed += Decimal(str(item.get("meals_redeemed", 0)))
         elif pk.startswith("MEAL#") and sk == "META":
-            meal_slots_stats.append({"meal_id": item.get("meal_id"), "date": item.get("date"),
-                                     "slot": item.get("slot"), "name": item.get("name"),
-                                     "price": item.get("price"), "opted_in_count": item.get("opted_in_count", 0),
-                                     "redeemed_count": item.get("redeemed_count", 0), "menu_items": item.get("menu_items", [])})
+            meal_slots_stats.append({
+                "meal_id": item.get("meal_id"), "date": item.get("date"),
+                "slot": item.get("slot"), "name": item.get("name"),
+                "price": item.get("price"), "opted_in_count": item.get("opted_in_count", 0),
+                "redeemed_count": item.get("redeemed_count", 0), "menu_items": item.get("menu_items", [])
+            })
         elif pk.startswith("MEAL#") and sk.startswith("REVIEW#"):
             sent = item.get("sentiment", "NEUTRAL").upper()
             sentiments_count[sent] = sentiments_count.get(sent, 0) + 1
@@ -677,9 +705,12 @@ def handle_update_menu(body, auth_user):
         expr_attr_values[":tm"] = body["timing"]
     if not update_expr:
         return json_response(400, {"error": "No updates specified"})
-    res = table.update_item(Key={"PK": meal_id, "SK": "META"},
-                            UpdateExpression="SET " + ", ".join(update_expr),
-                            ExpressionAttributeValues=expr_attr_values, ReturnValues="ALL_NEW")
+    res = table.update_item(
+        Key={"PK": meal_id, "SK": "META"},
+        UpdateExpression="SET " + ", ".join(update_expr),
+        ExpressionAttributeValues=expr_attr_values,
+        ReturnValues="ALL_NEW"
+    )
     return json_response(200, {"message": f"Meal {meal_id} menu updated successfully", "updated_meal": res.get("Attributes")})
 
 # Main Lambda Handler
